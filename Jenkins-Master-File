@@ -1,0 +1,201 @@
+pipeline {
+    /* ------------------------------
+       Global / top-level directives
+       ------------------------------ */
+    agent none   // disable global agent so stages define their own
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 60, unit: 'MINUTES')
+        skipDefaultCheckout()   // skip implicit SCM checkout
+        disableConcurrentBuilds()
+        quietPeriod(5)
+        timestamps()
+    }
+
+    triggers {
+        cron('H 4 * * 1-5')  // every weekday at 4am
+        pollSCM('H/15 * * * *')  // poll git every 15 mins
+    }
+
+    tools {
+        maven 'Maven3'
+        jdk 'JDK17'
+        nodejs 'Node14'
+    }
+
+    parameters {
+        string(name: 'BRANCH', defaultValue: 'main', description: 'Git branch to build')
+        booleanParam(name: 'RUN_TESTS', defaultValue: true, description: 'Run tests?')
+        choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: 'Deployment environment')
+    }
+
+    environment {
+        MY_SECRET = credentials('my-secret-id')  // secret text
+        DOCKER_CREDS = credentials('docker-hub-creds') // username+password
+        GLOBAL_ENV = "globalValue"
+    }
+
+    libraries {
+        lib('my-shared-lib@main')  // shared Jenkins library
+    }
+
+    stages {
+        /* -------------------------
+           Stage with docker agent
+           ------------------------- */
+        stage('Build Java') {
+            agent {
+                docker {
+                    image 'openjdk:21'
+                    args '-v /tmp:/tmp'
+                }
+            }
+            options {
+                timeout(time: 15, unit: 'MINUTES')
+                retry(2)
+            }
+            when {
+                expression { return params.BRANCH == 'main' }
+            }
+            steps {
+                sh 'javac HelloWorld.java'
+            }
+            post {
+                success { echo "Java build succeeded" }
+                failure { echo "Java build failed" }
+            }
+        }
+
+        /* -------------------------
+           Stage with docker + label
+           ------------------------- */
+        stage('Build Python') {
+            agent {
+                docker { image 'python:3.11' }
+            }
+            when {
+                not { branch 'release/*' }
+            }
+            steps {
+                sh 'python3 -m py_compile script.py'
+            }
+        }
+
+        /* -------------------------
+           Parallel execution
+           ------------------------- */
+        stage('Parallel Testing') {
+            parallel {
+                stage('Linux Tests') {
+                    agent { label 'linux-node' }
+                    steps {
+                        sh 'echo Running Linux tests'
+                    }
+                }
+                stage('Windows Tests') {
+                    agent { label 'windows-node' }
+                    steps {
+                        bat 'echo Running Windows tests'
+                    }
+                }
+            }
+        }
+
+        /* -------------------------
+           Matrix execution
+           ------------------------- */
+        stage('Matrix Example') {
+            matrix {
+                axes {
+                    axis {
+                        name 'PLATFORM'
+                        values 'linux', 'windows'
+                    }
+                    axis {
+                        name 'JDK'
+                        values '11', '17'
+                    }
+                }
+                stages {
+                    stage('Test') {
+                        steps {
+                            sh 'echo Running on $PLATFORM with JDK $JDK'
+                        }
+                    }
+                }
+            }
+        }
+
+        /* -------------------------
+           Input / manual approval
+           ------------------------- */
+        stage('Approval Needed') {
+            steps {
+                input message: 'Deploy to production?', ok: 'Yes, deploy'
+            }
+        }
+
+        /* -------------------------
+           Docker login + push
+           ------------------------- */
+        stage('Docker Login & Push') {
+            agent { label 'linux-node' }
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'docker-hub-creds',
+                                                 usernameVariable: 'DOCKER_USER',
+                                                 passwordVariable: 'DOCKER_PASS')]) {
+                    sh '''
+                        echo $DOCKER_PASS | docker login -u $DOCKER_USER --password-stdin
+                        docker build -t myimage:latest .
+                        docker push myimage:latest
+                    '''
+                }
+            }
+        }
+
+        /* -------------------------
+           Deploy stage
+           ------------------------- */
+        stage('Deploy') {
+            agent any
+            when {
+                expression { return params.DEPLOY_ENV == 'prod' }
+            }
+            steps {
+                sh 'echo "Deploying app using secret: $MY_SECRET in $DEPLOY_ENV"'
+            }
+        }
+    }
+
+    /* ------------------------------
+       Global post conditions
+       ------------------------------ */
+    post {
+        always {
+            echo 'Cleaning up workspace...'
+            cleanWs()
+        }
+        success {
+            echo 'Pipeline succeeded! ✅'
+        }
+        failure {
+            echo 'Pipeline failed! ❌'
+        }
+        unstable {
+            echo 'Pipeline is unstable ⚠️'
+        }
+        aborted {
+            echo 'Pipeline was aborted 🛑'
+        }
+        fixed {
+            echo 'Pipeline is fixed after last failure 🎉'
+        }
+        regression {
+            echo 'Pipeline regressed (was passing, now failing) 🔴'
+        }
+        changed {
+            echo 'Pipeline status changed since last run'
+        }
+    }
+}
